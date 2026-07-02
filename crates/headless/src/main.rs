@@ -23,6 +23,8 @@ use vrcx_0_host::error_log::{
 };
 use vrcx_0_runtime_host::{RuntimeHostOptions, RuntimeHostState};
 
+mod server;
+
 fn main() -> ExitCode {
     build_adaptive_tokio_runtime().block_on(async_main())
 }
@@ -42,6 +44,27 @@ fn build_adaptive_tokio_runtime() -> tokio::runtime::Runtime {
 async fn async_main() -> ExitCode {
     init_tls_crypto_provider();
 
+    let args: Vec<String> = std::env::args().collect();
+    let force_login = args.iter().any(|arg| arg == "--login" || arg == "-l");
+
+    let host = args
+        .iter()
+        .position(|arg| arg == "--host")
+        .and_then(|i| args.get(i + 1).cloned())
+        .unwrap_or_else(|| "0.0.0.0".to_string());
+
+    let port = args
+        .iter()
+        .position(|arg| arg == "--port")
+        .and_then(|i| args.get(i + 1).and_then(|p| p.parse::<u16>().ok()))
+        .unwrap_or(9000);
+
+    let web_dir = args
+        .iter()
+        .position(|arg| arg == "--web-dir")
+        .and_then(|i| args.get(i + 1).map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("../../dist"));
+
     let app_data_dir = match resolve_app_data_dir() {
         Ok(resolution) => {
             init_tracing(Some(resolution.current_dir.clone()));
@@ -59,33 +82,40 @@ async fn async_main() -> ExitCode {
         }
     };
 
-    let state = match RuntimeHostState::new(RuntimeHostOptions {
-        realtime_origin: "http://localhost:9000".into(),
-        launched_from_autostart: false,
-        app_data_dir: app_data_dir.clone(),
-        app_version: String::new(),
-    }) {
-        Ok(state) => state,
-        Err(error) => {
-            report_headless_error(
-                Some(&app_data_dir.current_dir),
-                "headless:startup",
-                format!("headless startup failed: {error}"),
-            );
-            return ExitCode::from(1);
-        }
-    };
+    let state = Arc::new(
+        match RuntimeHostState::new(RuntimeHostOptions {
+            realtime_origin: "http://localhost:9000".into(),
+            launched_from_autostart: false,
+            app_data_dir: app_data_dir.clone(),
+            app_version: String::new(),
+        }) {
+            Ok(state) => state,
+            Err(error) => {
+                report_headless_error(
+                    Some(&app_data_dir.current_dir),
+                    "headless:startup",
+                    format!("headless startup failed: {error}"),
+                );
+                return ExitCode::from(1);
+            }
+        },
+    );
 
     let (fatal_tx, mut fatal_rx) = mpsc::unbounded_channel();
     let console_sink = ConsoleRuntimeEventSink::new(fatal_tx, app_data_dir.current_dir.clone());
-    state.set_event_sink(console_sink.clone());
+    let (event_sender, _) = tokio::sync::broadcast::channel(100);
+    let broadcast_sink = server::BroadcastEventSink {
+        inner: Arc::new(console_sink.clone()),
+        sender: event_sender.clone(),
+    };
+    state.set_event_sink(broadcast_sink);
     state
         .runtime_context
         .tasks
         .set_executor(TokioRuntimeTaskExecutor);
 
     match state
-        .start_backend_runtime(BackendRuntimeMode::Headless)
+        .start_backend_runtime(BackendRuntimeMode::Headless, force_login)
         .await
     {
         Ok(_) => {}
@@ -98,6 +128,15 @@ async fn async_main() -> ExitCode {
             return ExitCode::from(1);
         }
     }
+
+    let server_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        if let Err(err) =
+            server::start_server(server_state, &host, port, web_dir, event_sender).await
+        {
+            eprintln!("Web server error: {}", err);
+        }
+    });
 
     println!("headless runtime is running. Press Ctrl+C to stop.");
     tokio::select! {

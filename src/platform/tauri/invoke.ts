@@ -8,8 +8,39 @@ type InvokeFn = <TReturn = unknown>(
 
 let invokeFn: InvokeFn | null = null;
 
+async function webInvoke<TReturn = unknown>(
+    command: string,
+    args?: InvokeArgs
+): Promise<TReturn> {
+    const protocol = window.location.protocol;
+    const host = window.location.host;
+    const url = `${protocol}//${host}/api/invoke`;
+
+    const response = await fetch(url, {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({ command, args: args || null })
+    });
+
+    const result = await response.json();
+    if (!result.success) {
+        throw new PlatformUnavailableError(
+            result.error || `Web command failed: ${command}`
+        );
+    }
+
+    return result.data as TReturn;
+}
+
 async function loadInvoke(): Promise<InvokeFn> {
     if (invokeFn) {
+        return invokeFn;
+    }
+
+    if (typeof window !== 'undefined' && !(window as any).__TAURI_INTERNALS__) {
+        invokeFn = webInvoke as InvokeFn;
         return invokeFn;
     }
 
@@ -18,7 +49,8 @@ async function loadInvoke(): Promise<InvokeFn> {
         invokeFn = core.invoke as InvokeFn;
         return invokeFn;
     } catch {
-        throw new PlatformUnavailableError('Unable to load Tauri invoke API');
+        invokeFn = webInvoke as InvokeFn;
+        return invokeFn;
     }
 }
 

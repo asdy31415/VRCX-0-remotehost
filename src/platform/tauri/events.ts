@@ -41,10 +41,37 @@ function dispatch(name: string, payload: unknown): void {
     }
 }
 
+let webSocket: WebSocket | null = null;
+function getWebSocket(): WebSocket {
+    if (!webSocket) {
+        const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+        const host = window.location.host;
+        const url = `${protocol}//${host}/api/events`;
+        webSocket = new WebSocket(url);
+        webSocket.onmessage = (msg) => {
+            try {
+                const data = JSON.parse(msg.data);
+                dispatch(data.event, data.payload);
+            } catch (e) {
+                console.error('Failed to parse WS event', e);
+            }
+        };
+        webSocket.onclose = () => {
+            webSocket = null;
+        };
+    }
+    return webSocket;
+}
+
 async function ensureTauriSubscription(name: string): Promise<UnlistenFn> {
     const existing = tauriRegistrations.get(name);
     if (existing) {
         return existing.promise;
+    }
+
+    if (typeof window !== 'undefined' && !(window as any).__TAURI_INTERNALS__) {
+        getWebSocket();
+        return Promise.resolve(() => undefined);
     }
 
     const bucket: TauriEventRegistration = {
